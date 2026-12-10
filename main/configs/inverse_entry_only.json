@@ -1,0 +1,41 @@
+{
+  "strategy_id": "SWING-001",
+  "paper_trade_mode": true,
+  "policy_version": "INVERSE_ENTRY_ONLY_V1_20261209",
+  "signal_policy": "INVERSE_ETF_NATIVE_CHART",
+  "qualification_policy": "ENTRY_ONLY",
+  "financial_health_policy": "IGNORED_BY_USER",
+  "symbols": {
+    "NVD": {
+      "underlying": "NVDA",
+      "long_vehicle": "NVDX",
+      "issuer": "GraniteShares",
+      "strategy_id": "NVD_NATIVE_STRATEGY_F_1H_PRIMARY"
+    },
+    "PLTZ": {
+      "underlying": "PLTR",
+      "long_vehicle": "PLTU",
+      "issuer": "Defiance",
+      "strategy_id": "PLTZ_NATIVE_BIGBELUGA_RANGE_1H_PRIMARY"
+    },
+    "DAMD": {
+      "underlying": "AMD",
+      "long_vehicle": "AMDL",
+      "issuer": "Defiance",
+      "strategy_id": "DAMD_NATIVE_C2_RECON_1H_PRIMARY"
+    },
+    "AMZO": {
+      "underlying": "AMZN",
+      "long_vehicle": "AMZU",
+      "issuer": "Tradr",
+      "strategy_id": "AMZO_NATIVE_KELTNER_LONG_4H_PRIMARY"
+    },
+    "MSTZ": {
+      "underlying": "MSTR",
+      "long_vehicle": "MSTU",
+      "issuer": "T-REX",
+      "default_strategy_authorized": true,
+      "strategy_id": "MSTZ_DEFAULT_KELTNER_DAILY_PRIMARY"
+    }
+  }
+}
