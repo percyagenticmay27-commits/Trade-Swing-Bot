@@ -1,0 +1,41 @@
+{
+  "change": "AMDL and ANTO manual SGOV admission with default Daily Keltner",
+  "date": "2026-12-19",
+  "files": [
+    {
+      "path": "tests/test_amd_amdl_frozen_assignment.py",
+      "before_sha256": "2c87645c3fb3c1517b6827f4e184b08caa7a1ce361da1c85e0864641039e3f93",
+      "after_sha256": "246d0f24433adfa8d59d75dfb72340d3526b0540dc3dff48e0d900ef3a4c9dfa"
+    },
+    {
+      "path": "tests/test_inverse_entry_policy.py",
+      "before_sha256": "212888eaaa69a1ca7b1c489787453ab48786e4c56f744712f56726152207534f",
+      "after_sha256": "24728d4a812dee75388aa56fa11baaec1d3491722f02a77a0cbd2644314ab69f"
+    },
+    {
+      "path": "configs/frozen_strategy_assignments.json",
+      "before_sha256": "3489f452871f768261bbe96a077cba8059b28186b8c82c06477a1fc0106ea98f",
+      "after_sha256": "94b2b93d9819d7152dd3fdffb53ac974293e2f1c11e5c6b87681634ea6158f29"
+    },
+    {
+      "path": "src/swing_trade_bot/swing_sgov_candidate_state.py",
+      "before_sha256": "807fa003195702f1bc45b43272302d332ca7c082d49d01580d1438c1333632a9",
+      "after_sha256": "63d217aaa29d982678aabe480e51b7d2ef501d3982f1ff1f48b4c32011e3b246"
+    },
+    {
+      "path": "src/swing_trade_bot/allocation_candidates.py",
+      "before_sha256": "af1e540db28a6ede42798525463c649d7049a85e9c8bce8f9fd23b4a70e01388",
+      "after_sha256": "8bafdd6f8465c5f4f1f61bf4f3a2031f608a607259d80279f29189b4e28804f0"
+    },
+    {
+      "path": "tests/test_manual_sgov_admission.py",
+      "before_sha256": null,
+      "after_sha256": "d6e064c79b002b6bca5dd695e5f4db89420424410fa15fec0b823622e7437fd1"
+    },
+    {
+      "path": "docs/MANUAL_SGOV_KELTNER_20261219.md",
+      "before_sha256": null,
+      "after_sha256": "786a6e4c656ebde05467389dee526530790c9fe1ed69a22f4641fc58e3912699"
+    }
+  ]
+}

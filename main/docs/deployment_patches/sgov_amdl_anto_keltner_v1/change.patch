@@ -1,0 +1,320 @@
+--- a/tests/test_amd_amdl_frozen_assignment.py
++++ b/tests/test_amd_amdl_frozen_assignment.py
+@@ -10,8 +10,8 @@
+ def test_amd_amdl_frozen_assignment_stack() -> None:
+     stack = resolve_frozen_stack("AMDL", CONFIG_PATH)
+     assert stack is not None
+-    assert stack.research_status == "AMD_SIGNAL_MAPPED_AMDL_PAPER_VALIDATION"
+-    assert stack.primary.strategy_id == "AMDL_AMD_AI_C2_QUALITY_1H_PRIMARY"
++    assert stack.research_status == "USER_DEFAULT_DAILY_KELTNER_20261219"
++    assert stack.primary.strategy_id == "AMDL_AMD_DEFAULT_KELTNER_DAILY_PRIMARY"
+     assert [item.strategy_id for item in stack.shadows] == [
+         "AMDL_AMD_AI_C2_PROFIT_1H_SHADOW_1",
+         "AMDL_AMD_ZERO_LAG_BALANCE_1H_SHADOW_2",
+@@ -37,15 +37,13 @@
+     assert stack is not None
+     spec = stack.primary
+ 
+-    assert spec.engine_id == "C2_RECON"
+-    assert spec.timeframe == "1H"
++    assert spec.engine_id == "KELTNER_LONG"
++    assert spec.timeframe == "DAILY"
+     assert spec.parameters == {
+-        "mode": "K_K_CROSS",
+-        "hma_length": 0,
+-        "chop_max": 45.0,
+-        "adx_min": 0.0,
+-        "rsi_min": 50.0,
++        "price_source": "OHLC4", "kc_length": 14, "kc_factor": 1.0,
++        "average_type": "WILDER_RMA", "entry_mode": "UPPER_CLOSE", "exit_mode": "UPPER",
+     }
++
+ 
+ 
+ def test_amd_historical_checkpoints_share_same_validation_period() -> None:
+@@ -53,7 +51,7 @@
+     rows = {
+         row["strategy_id"]: row
+         for row in payload["strategies"]
+-        if row["strategy_id"].startswith("AMDL_AMD_")
++        if row["strategy_id"].startswith("AMDL_AMD_") and "frozen_checkpoint" in row
+     }
+     expected = {
+         "AMDL_AMD_AI_C2_QUALITY_1H_PRIMARY": (170, 57.65, 52.72, 2.08, 6.43),
+--- a/tests/test_inverse_entry_policy.py
++++ b/tests/test_inverse_entry_policy.py
+@@ -70,6 +70,8 @@
+  stacks={x["symbol"]:specs[x["primary_strategy_id"]] for x in d["symbols"]}
+  for inverse,long in [("NVD","NVDX"),("PLTZ","PLTU"),("DAMD","AMDL"),("AMZO","AMZU")]:
+   a,b=stacks[inverse],stacks[long]
++  prior=next(x for x in d['symbols'] if x['symbol']==long).get('previous_primary_strategy_id')
++  if prior:b=specs[prior]  # Copies stay frozen when the long-side assignment is explicitly replaced.
+   assert (a["engine_id"],a["timeframe"],a["parameters"],a["catastrophic_stop_percent"])==(b["engine_id"],b["timeframe"],b["parameters"],b["catastrophic_stop_percent"])
+   assert a["signal_symbol"]==a["vehicle_symbol"]==inverse
+  assert stacks["MSTZ"]["parameters"]==stacks["NEBX"]["parameters"]
+--- a/configs/frozen_strategy_assignments.json
++++ b/configs/frozen_strategy_assignments.json
+@@ -87,8 +87,8 @@
+     },
+     {
+       "symbol": "AMDL",
+-      "research_status": "AMD_SIGNAL_MAPPED_AMDL_PAPER_VALIDATION",
+-      "primary_strategy_id": "AMDL_AMD_AI_C2_QUALITY_1H_PRIMARY",
++      "research_status": "USER_DEFAULT_DAILY_KELTNER_20261219",
++      "primary_strategy_id": "AMDL_AMD_DEFAULT_KELTNER_DAILY_PRIMARY",
+       "shadow_strategy_ids": [
+         "AMDL_AMD_AI_C2_PROFIT_1H_SHADOW_1",
+         "AMDL_AMD_ZERO_LAG_BALANCE_1H_SHADOW_2",
+@@ -96,7 +96,8 @@
+         "AMDL_AMD_ZERO_LAG_NATIVE_1H_SHADOW_4"
+       ],
+       "shadow_slot_3": "AMDL_AMD_AI_C1_DAILY_SHADOW_3",
+-      "shadow_slot_4": "AMDL_AMD_ZERO_LAG_NATIVE_1H_SHADOW_4"
++      "shadow_slot_4": "AMDL_AMD_ZERO_LAG_NATIVE_1H_SHADOW_4",
++      "previous_primary_strategy_id": "AMDL_AMD_AI_C2_QUALITY_1H_PRIMARY"
+     },
+     {
+       "symbol": "AVL",
+@@ -163,6 +164,15 @@
+       "primary_strategy_id": "MSTZ_DEFAULT_KELTNER_DAILY_PRIMARY",
+       "shadow_strategy_ids": [],
+       "shadow_slot_3": null
++    },
++    {
++      "symbol": "ANTO",
++      "research_status": "SYSTEM_DEFAULT_FALLBACK",
++      "primary_strategy_id": "ANTO_ANTO_DEFAULT_KELTNER_DAILY_PRIMARY",
++      "shadow_strategy_ids": [
++        "ANTO_ANTO_DEFAULT_STOCHASTIC_DAILY_SHADOW_1"
++      ],
++      "shadow_slot_3": null
+     }
+   ],
+   "strategies": [
+@@ -1050,8 +1060,8 @@
+         "rsi_min": 50.0
+       },
+       "catastrophic_stop_percent": 20.0,
+-      "assignment_mode": "DIRECT",
+-      "enabled": true,
++      "assignment_mode": "SHADOW",
++      "enabled": false,
+       "paper_trade_mode": true,
+       "frozen_checkpoint": {
+         "source_symbol": "AMD",
+@@ -1063,7 +1073,8 @@
+         "net_pl_dollars": 52.72,
+         "profit_factor": 2.08,
+         "max_drawdown_dollars": 6.43
+-      }
++      },
++      "retirement_reason": "USER_REPLACED_WITH_DEFAULT_DAILY_KELTNER_20261219"
+     },
+     {
+       "strategy_id": "AMDL_AMD_AI_C2_PROFIT_1H_SHADOW_1",
+@@ -1573,6 +1584,86 @@
+       "assignment_mode": "DIRECT",
+       "enabled": true,
+       "paper_trade_mode": true
++    },
++    {
++      "strategy_id": "ANTO_ANTO_DEFAULT_KELTNER_DAILY_PRIMARY",
++      "name": "ANTO ANTO-Signal Default Keltner Daily Primary",
++      "signal_symbol": "ANTO",
++      "vehicle_symbol": "ANTO",
++      "timeframe": "DAILY",
++      "engine_id": "KELTNER_LONG",
++      "parameters": {
++        "price_source": "OHLC4",
++        "kc_length": 14,
++        "kc_factor": 1.0,
++        "average_type": "WILDER_RMA",
++        "entry_mode": "UPPER_CLOSE",
++        "exit_mode": "UPPER"
++      },
++      "catastrophic_stop_percent": 20.0,
++      "assignment_mode": "DIRECT",
++      "enabled": true,
++      "paper_trade_mode": true
++    },
++    {
++      "strategy_id": "ANTO_ANTO_DEFAULT_STOCHASTIC_DAILY_SHADOW_1",
++      "name": "ANTO ANTO-Signal Default Stochastic Daily Shadow 1",
++      "signal_symbol": "ANTO",
++      "vehicle_symbol": "ANTO",
++      "timeframe": "DAILY",
++      "engine_id": "STOCHASTIC_DEFAULT",
++      "parameters": {
++        "k_length": 14,
++        "k_slowing": 3,
++        "d_length": 3,
++        "average_type": "SIMPLE",
++        "red_line": "D",
++        "blue_line": "K",
++        "buy_level": 50.0,
++        "overbought": 80.0
++      },
++      "catastrophic_stop_percent": 20.0,
++      "assignment_mode": "SHADOW",
++      "enabled": true,
++      "paper_trade_mode": true
++    },
++    {
++      "strategy_id": "AMDL_AMD_DEFAULT_KELTNER_DAILY_PRIMARY",
++      "name": "AMDL AMD-Signal Default Keltner Daily Primary",
++      "signal_symbol": "AMD",
++      "vehicle_symbol": "AMDL",
++      "timeframe": "DAILY",
++      "engine_id": "KELTNER_LONG",
++      "parameters": {
++        "price_source": "OHLC4",
++        "kc_length": 14,
++        "kc_factor": 1.0,
++        "average_type": "WILDER_RMA",
++        "entry_mode": "UPPER_CLOSE",
++        "exit_mode": "UPPER"
++      },
++      "catastrophic_stop_percent": 20.0,
++      "assignment_mode": "DIRECT",
++      "enabled": true,
++      "paper_trade_mode": true
++    }
++  ],
++  "user_sgov_candidates": [
++    {
++      "symbol": "ANTO",
++      "enabled": true,
++      "admitted_date": "2026-12-19",
++      "instrument_name": "Direxion Daily Anthropic Bull 2X ETF",
++      "verification_source": "ROBINHOOD_MCP_INSTRUMENT_SEARCH",
++      "instrument_id": "3ac975a9-4c1c-4d04-b288-e11a9ed5cbbe"
++    },
++    {
++      "symbol": "AMDL",
++      "instrument_name": "GraniteShares 2x Long AMD Daily ETF",
++      "instrument_id": "475c5825-b83b-4b0c-b932-56754dda6faa",
++      "enabled": true,
++      "admitted_date": "2026-12-19",
++      "verification_source": "ROBINHOOD_MCP_INSTRUMENT_SEARCH"
+     }
+   ]
+ }
+--- a/src/swing_trade_bot/swing_sgov_candidate_state.py
++++ b/src/swing_trade_bot/swing_sgov_candidate_state.py
+@@ -91,6 +91,32 @@
+             "source_closed_trade_id": closed.get("closed_trade_id"),
+             "mapping_source": mapping_source,
+         })
++    # Explicit user-admitted candidates do not need a fabricated previous trade.
++    # They own no SGOV cash and still require normal FH/entry/allocation approval.
++    listed={row["underlying_symbol"] for row in rows}
++    for candidate in assignments.get("user_sgov_candidates", []):
++        if not isinstance(candidate, Mapping) or candidate.get("enabled") is not True:
++            continue
++        vehicle=_symbol(candidate.get("symbol"))
++        matching=by_vehicle.get(vehicle, [])
++        if len(matching)!=1 or vehicle in open_symbols:
++            continue
++        strategy=matching[0]
++        underlying=_symbol(strategy.get("signal_symbol"))
++        if not underlying or underlying in listed or underlying in held_underlyings:
++            continue
++        rows.append({
++            "underlying_symbol": underlying, "leveraged_symbol": vehicle,
++            "has_prior_governed_funding": False, "user_authorized_pool_candidate": True,
++            "current_allocated_cash": 0.0, "historical_exit_proceeds": 0.0,
++            "ownership_status": "SHARED_POOL_CANDIDATE",
++            "parking_reason": "USER_ADMITTED_AWAITING_FH_AND_ENTRY",
++            "parking_date": candidate.get("admitted_date"),
++            "mapping_source": "USER_AUTHORIZED_DIRECT_STRATEGY",
++            "instrument_name": candidate.get("instrument_name"),
++            "qualification_policy": "STANDARD_FH_AND_ENTRY",
++        })
++        listed.add(underlying)
+     rows.sort(key=lambda row: row["underlying_symbol"])
+     return {
+         "schema_version": "1.0",
+--- a/src/swing_trade_bot/allocation_candidates.py
++++ b/src/swing_trade_bot/allocation_candidates.py
+@@ -19,7 +19,7 @@
+         p=json.loads(parked.read_text())
+         if p.get('paper_trade_mode') is not True:raise ValueError('SGOV evidence must be paper only')
+         for r in p.get('rows',[]):
+-            if not isinstance(r,dict) or not r.get('has_prior_governed_funding') or not symbol(r):continue
++            if not isinstance(r,dict) or not (r.get('has_prior_governed_funding') or r.get('user_authorized_pool_candidate') is True) or not symbol(r):continue
+             s=symbol(r);prior=rows.get(s,{})
+             rows[s]={**prior,**r,'underlying_symbol':s,'candidate_source':'SGOV','capacity_status':'ACTIVE','watchlist_status':'WATCHLIST','current_allocated_cash':0.0,'ownership_status':'SHARED_POOL_CANDIDATE'}
+     return list(rows.values())
+@@ -35,7 +35,7 @@
+         payload=json.loads(parked.read_text())
+         if payload.get('paper_trade_mode') is not True:raise ValueError('SGOV evidence must be paper only')
+         for row in payload.get('rows',[]):
+-            if not isinstance(row,dict) or row.get('has_prior_governed_funding') is not True:continue
++            if not isinstance(row,dict) or not (row.get('has_prior_governed_funding') is True or row.get('user_authorized_pool_candidate') is True):continue
+             symbol=str(row.get('underlying_symbol') or '').strip().upper()
+             vehicle=str(row.get('leveraged_symbol') or '').strip().upper()
+             if symbol and vehicle:mapping.setdefault(symbol,vehicle)
+--- /dev/null
++++ b/tests/test_manual_sgov_admission.py
+@@ -0,0 +1,46 @@
++import json
++from pathlib import Path
++from swing_trade_bot.swing_sgov_candidate_state import build_sgov_candidate_report
++from swing_trade_bot.allocation_candidates import allocation_candidate_rows,evidence_vehicle_mapping
++from swing_trade_bot.frozen_strategy_assignment_registry import resolve_frozen_stack
++
++def assignments():
++ return {'paper_trade_mode':True,'strategies':[dict(strategy_id='ANTO_P',signal_symbol='ANTO',
++  vehicle_symbol='ANTO',assignment_mode='DIRECT',enabled=True)],
++  'user_sgov_candidates':[dict(symbol='ANTO',enabled=True,admitted_date='2026-12-19')]}
++
++def test_new_admission_has_no_fabricated_trade_or_reserved_cash():
++ d=build_sgov_candidate_report({'paper_trade_mode':True,'closed_trades':[]},{'positions':[]},assignments())
++ row=d['rows'][0]
++ assert row['user_authorized_pool_candidate'] is True
++ assert row['has_prior_governed_funding'] is False
++ assert row['historical_exit_proceeds']==row['current_allocated_cash']==0
++ assert row['qualification_policy']=='STANDARD_FH_AND_ENTRY'
++ assert d['historical_exit_proceeds']==0
++
++def test_open_position_removes_manual_candidate():
++ d=build_sgov_candidate_report({'paper_trade_mode':True,'closed_trades':[]},
++  {'positions':[dict(symbol='ANTO',status='OPEN')]},assignments())
++ assert d['rows']==[]
++
++def test_manual_candidate_survives_rebuild_and_reaches_evidence_mapping(tmp_path):
++ results=tmp_path/'results';results.mkdir();configs=tmp_path/'configs';configs.mkdir()
++ (results/'watchlist_report.json').write_text(json.dumps({'rows':[]}))
++ payload=build_sgov_candidate_report({'paper_trade_mode':True,'closed_trades':[]},{'positions':[]},assignments())
++ (results/'sgov_candidate_report.json').write_text(json.dumps(payload))
++ rows=allocation_candidate_rows(results)
++ assert len(rows)==1 and rows[0]['underlying_symbol']=='ANTO'
++ assert rows[0]['current_allocated_cash']==0 and rows[0]['watchlist_status']=='WATCHLIST'
++ # A normal registry plus the SGOV evidence supplies the new same-symbol mapping.
++ (configs/'registry.json').write_text(json.dumps({'schema_version':'2.0','strategy_id':'SWING-001','paper_trade_mode':True,'mappings':[]}))
++ assert evidence_vehicle_mapping(configs/'registry.json')['ANTO']=='ANTO'
++
++def test_both_deployed_candidates_use_default_daily_keltner_and_are_unfunded():
++ config=Path('configs/frozen_strategy_assignments.json')
++ for symbol,signal in [('AMDL','AMD'),('ANTO','ANTO')]:
++  spec=resolve_frozen_stack(symbol,config).primary
++  assert spec.engine_id=='KELTNER_LONG' and spec.timeframe=='DAILY'
++  assert spec.signal_symbol==signal and spec.vehicle_symbol==symbol
++  assert spec.parameters['kc_length']==14 and spec.parameters['kc_factor']==1
++  assert spec.parameters['price_source']=='OHLC4'
++  assert spec.parameters['entry_mode']=='UPPER_CLOSE'
+--- /dev/null
++++ b/docs/MANUAL_SGOV_KELTNER_20261219.md
+@@ -0,0 +1,12 @@
++# AMDL and ANTO SGOV admission
++User-authorized on December 19, 2026. AMDU was corrected to AMDL.
++AMDL retains AMD as its signal chart and uses AMDL for paper execution.
++ANTO uses its own chart. Both primaries use Daily Keltner: OHLC4,
++Wilder RMA length 14, factor 1.0, UPPER_CLOSE entry and UPPER exit.
++AMDL's prior primary remains disabled for audit; its four shadows and DAMD's
++frozen assignment are unchanged. ANTO receives the standard stochastic shadow.
++Explicit user_sgov_candidates survive report rebuilding without fabricated
++historical funding or trades. These candidates reserve no cash and remain
++subject to normal financial-health, entry, data and shared-pool allocation gates.
++No purchases or broker orders are part of this change.
++Validation: 37 targeted tests passed.
