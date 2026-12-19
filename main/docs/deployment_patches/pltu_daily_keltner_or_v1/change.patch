@@ -1,0 +1,391 @@
+--- a/main/src/swing_trade_bot/assigned_strategy_entry_score.py
++++ b/main/src/swing_trade_bot/assigned_strategy_entry_score.py
+@@ -61,7 +61,16 @@
+             bars=_completed_chart_bars(build_chart_bars(raw,p.timeframe),raw,p.timeframe)
+             if not bars:raise ValueError('No completed assigned-strategy chart bars')
+             decision=evaluate_frozen_signal(p.engine_id,p.parameters,bars)
+-            checks=score_decision(symbol,p,decision,bars[-1])
++            from .pltu_keltner_alternative import enabled,daily_snapshot,choose,BRANCH
++            if enabled(p,now):
++                vehicle=regular_session_rows(load_intraday_csv(Path(data_root)/'intraday'/f'{p.vehicle_symbol}.csv',source_timezone='America/New_York'))
++                try: alternative_daily=daily_snapshot(vehicle,now)
++                except ValueError as exc:
++                    alternative_daily=None
++                    row['fallback_error']=str(exc)
++                decision=choose(p,decision,alternative_daily)
++            branch=decision.diagnostics.get('entry_branch','BIGBELUGA')
++            checks={} if branch==BRANCH else score_decision(symbol,p,decision,bars[-1])
+             trigger=bool(decision.entry_signal)
+             components={'strategy_buy_trigger':{'passed':trigger,'maximum_points':70.0,'points':70.0 if trigger else 0.0}}
+             weight=30.0/len(checks) if checks else 0.0
+@@ -76,6 +85,16 @@
+                 completed_bar_date=bars[-1].timestamp.date().isoformat(),
+                 signal_bar_timestamp=bars[-1].timestamp.isoformat(),
+                 bar_status='COMPLETED_ASSIGNED_STRATEGY_BAR',strategy_diagnostics=dict(decision.diagnostics))
++            if enabled(p,now):
++                row['entry_branch']=branch
++                row['entry_policy']='BIGBELUGA_OR_PLTU_DAILY_KELTNER'
++                row['primary_strategy_diagnostics']=dict(evaluate_frozen_signal(p.engine_id,p.parameters,bars).diagnostics)
++                if branch==BRANCH:
++                    daily=decision.diagnostics['fallback_daily']
++                    row.update(signal_symbol='PLTU',timeframe='DAILY',engine_id='KELTNER_LONG',
++                        configured_parameters=daily['parameters'],
++                        signal_bar_timestamp=daily['signal_bar_timestamp'],
++                        completed_bar_date=daily['completed_session'])
+         except (ValueError,OSError,KeyError,TypeError) as exc:row['error']=str(exc)
+         rows.append(row)
+     return {'schema_version':'2.0','policy_version':'ASSIGNED_PRIMARY_ENTRY_V2',
+--- a/main/src/swing_trade_bot/frozen_primary_signal_execution_workflow.py
++++ b/main/src/swing_trade_bot/frozen_primary_signal_execution_workflow.py
+@@ -258,6 +258,10 @@
+         raise ValueError("saved signal chart-bar cursor is no longer present in intraday archive")
+     completed_timestamps = {bar.timestamp.isoformat() for bar in completed_signal_bars}
+     execution_timing = frozen_engine_execution_timing(primary.engine_id)
++    from .pltu_keltner_alternative import enabled,stage_current_setup
++    if enabled(primary):
++        stage_current_setup(primary,symbol_state,vehicle_raw_rows,ledger_dir,
++            evaluate_frozen_signal(primary.engine_id,primary.parameters,completed_signal_bars))
+     pending = symbol_state.get("pending_signal")
+     executed: list[dict[str, Any]] = []
+     blocked_entry = False
+@@ -280,7 +284,9 @@
+     if execution_timing == "CONFIRMED_SIGNAL_NEXT_CHART_BAR_OPEN" and isinstance(pending, Mapping) and start_index < len(signal_chart_bars):
+         boundary = signal_chart_bars[start_index].timestamp
+         next_boundary = signal_chart_bars[start_index + 1].timestamp if start_index + 1 < len(signal_chart_bars) else None
+-        fill_row = _first_vehicle_row_in_bucket(boundary, next_boundary, vehicle_raw_rows)
++        not_before = _parse_timestamp(pending["not_before"]) if pending.get("not_before") else None
++        fill_row = (_first_vehicle_row_in_bucket(boundary, next_boundary, vehicle_raw_rows)
++                    if not_before is None or boundary >= not_before else None)
+         if fill_row is not None:
+             event = _event_from_pending(symbol=primary.vehicle_symbol, strategy_id=primary.strategy_id, pending=pending, fill_timestamp=fill_row.timestamp.isoformat(), fill_price=fill_row.open, target_notional=_allocation_notional(symbol_state))
+             applied = execute_frozen_primary_event(event, config_path=config_path, ledger_dir=ledger_dir)
+@@ -299,6 +305,8 @@
+             continue
+ 
+         decision = evaluate_frozen_signal(primary.engine_id, primary.parameters, signal_chart_bars[: index + 1])
++        from .pltu_keltner_alternative import workflow_decision,BRANCH
++        decision=workflow_decision(primary,decision,vehicle_raw_rows,bar,symbol_state,ledger_dir)
+         latest_signal_diagnostics = dict(getattr(decision, "diagnostics", {}) or {})
+         latest_signal_diagnostics.update({
+             "entry_signal": bool(decision.entry_signal),
+@@ -320,6 +328,8 @@
+                 blocked_entry = True
+ 
+         if desired_side is not None:
++            branch=(getattr(decision,'diagnostics',{}) or {}).get('entry_branch')
++            if branch==BRANCH:reason=reason+'_'+BRANCH
+             if execution_timing == "CONFIRMED_SIGNAL_BAR_CLOSE":
+                 fill_row = _last_vehicle_row_in_bucket(bar.timestamp, next_timestamp, vehicle_raw_rows)
+                 if fill_row is None:
+--- a/main/src/swing_trade_bot/frozen_strategy_assignment_registry.py
++++ b/main/src/swing_trade_bot/frozen_strategy_assignment_registry.py
+@@ -62,6 +62,11 @@
+     params = raw.get("parameters", {})
+     if not isinstance(params, Mapping):
+         raise ValueError("strategy parameters must be an object")
++    params = dict(params)
++    if raw.get("entry_alternative") is not None:
++        if raw.get("strategy_id") != "PLTU_PLTR_BIGBELUGA_RANGE_1H_PRIMARY":
++            raise ValueError("entry alternative is authorized for PLTU only")
++        params["pltu_daily_keltner_alternative"] = dict(raw["entry_alternative"])
+     return FrozenStrategySpec(
+         strategy_id=str(raw["strategy_id"]).strip().upper(),
+         name=str(raw["name"]),
+--- a/main/configs/frozen_strategy_assignments.json
++++ b/main/configs/frozen_strategy_assignments.json
+@@ -615,6 +615,17 @@
+         "net_pl_dollars": 146.36,
+         "profit_factor": 3.44,
+         "max_drawdown_dollars": 12.5
++      },
++      "entry_alternative": {
++        "enabled": true,
++        "effective_date": "2026-12-19",
++        "signal_symbol": "PLTU",
++        "timeframe": "DAILY",
++        "kc_length": 14,
++        "kc_factor": 1.0,
++        "entry_mode": "UPPER_CLOSE",
++        "exit_mode": "UPPER",
++        "priority": "BIGBELUGA_FIRST"
+       }
+     },
+     {
+--- /dev/null
++++ b/main/src/swing_trade_bot/pltu_keltner_alternative.py
+@@ -0,0 +1,116 @@
++"""PLTU-only daily Keltner OR entry. Data/decisions only, no broker interface."""
++from datetime import datetime,timedelta,timezone
++from pathlib import Path
++import json
++import exchange_calendars as xc
++from .frozen_ai_signal_engines import FrozenSignalDecision,evaluate_frozen_signal
++from .intraday_chart_bars import build_chart_bars,NY_TZ
++
++BRANCH='PLTU_DAILY_KELTNER'
++PARAMS=dict(price_source='OHLC4',average_type='WILDER_RMA',kc_length=14,
++            kc_factor=1.0,entry_mode='UPPER_CLOSE',exit_mode='UPPER')
++
++def enabled(primary,at=None):
++    cfg=primary.parameters.get('pltu_daily_keltner_alternative',{})
++    now=at or datetime.now(timezone.utc)
++    return (primary.vehicle_symbol=='PLTU' and primary.signal_symbol=='PLTR'
++        and primary.engine_id=='BIGBELUGA_RANGE' and cfg.get('enabled') is True
++        and now.astimezone(NY_TZ).date().isoformat()>=cfg['effective_date'])
++
++def daily_snapshot(raw,asof):
++    """Only observed completed NY sessions; never use a forming daily candle."""
++    rows=[b for b in raw if b.timestamp<=asof]
++    calendar=xc.get_calendar('XNYS')
++    grouped={}
++    for b in rows:grouped.setdefault(b.timestamp.astimezone(NY_TZ).date().isoformat(),[]).append(b)
++    complete=[]
++    for day,group in sorted(grouped.items()):
++        if not calendar.is_session(day):continue
++        op=calendar.session_open(day).to_pydatetime()
++        cl=calendar.session_close(day).to_pydatetime()
++        if cl>asof or group[0].timestamp>op or group[-1].timestamp<cl-timedelta(minutes=1):continue
++        complete.extend(build_chart_bars(group,'DAILY'))
++    if len(complete)<30:raise ValueError('PLTU_DAILY_KELTNER_COMPLETED_WARMUP_REQUIRED')
++    # Require the latest session that actually completed by this observation.
++    day=asof.astimezone(NY_TZ).date().isoformat()
++    if calendar.is_session(day) and calendar.session_close(day).to_pydatetime()<=asof:
++        expected=day
++    else:
++        import pandas as pd
++        expected=calendar.date_to_session(pd.Timestamp(day),direction='previous').date().isoformat()
++        if expected==day:expected=calendar.previous_session(expected).date().isoformat()
++    if complete[-1].timestamp.astimezone(NY_TZ).date().isoformat()!=expected:
++        raise ValueError('PLTU_DAILY_KELTNER_LATEST_COMPLETED_SESSION_MISSING')
++    d=evaluate_frozen_signal('KELTNER_LONG',PARAMS,complete)
++    if d.diagnostics.get('ready') is not True:raise ValueError('PLTU_DAILY_KELTNER_NOT_READY')
++    upper=d.diagnostics['upper'];cl=complete[-1].close
++    return dict(d.diagnostics,close=cl,upper=upper,
++        setup_above_upper=cl>upper,exit_below_upper=cl<upper,
++        signal_bar_timestamp=complete[-1].timestamp.isoformat(),
++        completed_session=expected,signal_symbol='PLTU',timeframe='DAILY',
++        evaluated_at=asof.isoformat(),entry_semantics='CURRENT_COMPLETED_UPPER_CLOSE_NOT_FRESH_CROSS',
++        parameters=dict(PARAMS))
++
++def owner(ledger_dir):
++    """Recover branch from the actual open position's originating BUY, not a score."""
++    root=Path(ledger_dir)
++    try:
++        positions=json.loads((root/'open_positions.json').read_text()).get('positions',[])
++        current=next((p for p in positions if p.get('symbol')=='PLTU'),None)
++        if not current:return None
++        trades=json.loads((root/'trade_history.json').read_text()).get('trades',[])
++        buys=[t for t in trades if t.get('symbol')=='PLTU' and t.get('side')=='BUY']
++        buy=next((t for t in reversed(buys) if t.get('execution_timestamp')==current.get('opened_at')),None)
++        return BRANCH if buy and BRANCH in buy.get('reason','') else 'BIGBELUGA'
++    except FileNotFoundError:return None
++
++def choose(primary,decision,daily,*,position_owner=None,allow_daily_entry=True):
++    """One branch wins. No combined scores and no cross-strategy technical exits."""
++    diag=dict(decision.diagnostics)
++    diag.update(entry_alternative_enabled=True,primary_entry_signal=bool(decision.entry_signal),
++                fallback_daily=daily,entry_branch='BIGBELUGA')
++    if position_owner==BRANCH:
++        return FrozenSignalDecision(False,bool(daily and daily['exit_below_upper']),
++            decision.engine_id,dict(diag,entry_branch=BRANCH,exit_owner=BRANCH))
++    if position_owner:
++        return FrozenSignalDecision(False,decision.exit_signal,decision.engine_id,diag)
++    if decision.entry_signal:return FrozenSignalDecision(True,False,decision.engine_id,diag)
++    if daily and allow_daily_entry and daily['setup_above_upper']:
++        return FrozenSignalDecision(True,False,decision.engine_id,
++            dict(diag,ready=True,filter_ok=True,entry_branch=BRANCH))
++    return FrozenSignalDecision(False,False,decision.engine_id,diag)
++
++def workflow_decision(primary,decision,vehicle_rows,bar,state,ledger_dir):
++    # The primary 1H bar starts at 15:30 and finishes at 16:00 on a normal day.
++    end=bar.timestamp+timedelta(minutes=30 if bar.timestamp.hour==15 else 60)
++    if not enabled(primary,end):return decision
++    try:daily=daily_snapshot(vehicle_rows,end)
++    except ValueError as exc:
++        daily=None
++        diag=dict(decision.diagnostics,fallback_error=str(exc))
++        decision=FrozenSignalDecision(decision.entry_signal,decision.exit_signal,decision.engine_id,diag)
++    current_owner=owner(ledger_dir)
++    # Friday's daily setup cannot become a historical BUY during installation.
++    # New daily confirmations arm only once, on the hourly bucket containing close.
++    fresh=bool(daily and daily['completed_session']==bar.timestamp.astimezone(NY_TZ).date().isoformat()
++               and daily['signal_bar_timestamp']!=state.get('alternative_last_daily_signal'))
++    selected=choose(primary,decision,daily,position_owner=current_owner,allow_daily_entry=fresh)
++    if daily and fresh:state['alternative_last_daily_signal']=daily['signal_bar_timestamp']
++    return selected
++
++def stage_current_setup(primary,state,raw,ledger_dir,primary_decision,now=None):
++    """Arm the authorized current setup once; never authorize an earlier fill."""
++    now=now or datetime.now(timezone.utc)
++    if (not enabled(primary,now) or state.get('alternative_activation_armed')
++        or state.get('pending_signal') or owner(ledger_dir)
++        or primary_decision.entry_signal
++        or not float(state.get('allocation_notional') or 0)>0):
++        return
++    try:daily=daily_snapshot(raw,now)
++    except ValueError:return
++    if not daily['setup_above_upper']:return
++    state['pending_signal']=dict(side='BUY',signal_chart_bar=daily['signal_bar_timestamp'],
++        reason='FROZEN_DIRECT_PRIMARY_CURRENT_SETUP_ENTRY_'+BRANCH,
++        not_before=now.isoformat(),entry_branch=BRANCH,daily_evidence=daily)
++    state['alternative_activation_armed']=True
++    state['alternative_last_daily_signal']=daily['signal_bar_timestamp']
+--- /dev/null
++++ b/main/tests/test_pltu_keltner_alternative.py
+@@ -0,0 +1,120 @@
++from datetime import datetime,timedelta
++from types import SimpleNamespace
++from zoneinfo import ZoneInfo
++import json
++import pytest
++import exchange_calendars as xc
++from swing_trade_bot.frozen_ai_signal_engines import FrozenSignalDecision
++from swing_trade_bot.intraday_chart_bars import IntradayBar
++import swing_trade_bot.pltu_keltner_alternative as alt
++NY=ZoneInfo('America/New_York')
++def primary(vehicle='PLTU'):
++ return SimpleNamespace(vehicle_symbol=vehicle,signal_symbol='PLTR',engine_id='BIGBELUGA_RANGE',
++  parameters={'pltu_daily_keltner_alternative':{'enabled':True,'effective_date':'2026-12-19'}})
++def decision(entry=False,exit=False):
++ return FrozenSignalDecision(entry,exit,'BIGBELUGA_RANGE',{'ready':True,'filter_ok':True})
++def daily(up=True):
++ return {'setup_above_upper':up,'exit_below_upper':not up,
++  'completed_session':'2026-12-21','signal_bar_timestamp':'2026-12-21T09:30:00-05:00'}
++def test_priority_and_no_score_combining():
++ d=alt.choose(primary(),decision(True),daily())
++ assert d.entry_signal and d.diagnostics['entry_branch']=='BIGBELUGA'
++ d=alt.choose(primary(),decision(),daily())
++ assert d.entry_signal and d.diagnostics['entry_branch']==alt.BRANCH
++ assert not alt.choose(primary(),decision(),None).entry_signal
++ assert not alt.choose(primary(),decision(),daily(False)).entry_signal
++def test_branch_owns_technical_exit():
++ assert not alt.choose(primary(),decision(exit=True),daily(),position_owner=alt.BRANCH).exit_signal
++ assert alt.choose(primary(),decision(),daily(False),position_owner=alt.BRANCH).exit_signal
++ assert not alt.choose(primary(),decision(),daily(False),position_owner='BIGBELUGA').exit_signal
++ assert not alt.choose(primary(),decision(True),daily(),position_owner=alt.BRANCH).entry_signal
++def test_pltu_only_and_activation_not_retroactive():
++ assert not alt.enabled(primary('PLTZ'),datetime(2026,12,21,tzinfo=NY))
++ assert not alt.enabled(primary(),datetime(2026,12,18,tzinfo=NY))
++ assert alt.enabled(primary(),datetime(2026,12,21,tzinfo=NY))
++def raw_days():
++ cal=xc.get_calendar('XNYS');rows=[]
++ for i,session in enumerate(cal.sessions_in_range('2026-10-01','2026-12-18')):
++  op=cal.session_open(session).to_pydatetime().astimezone(NY)
++  cl=cal.session_close(session).to_pydatetime().astimezone(NY)-timedelta(minutes=1)
++  price=20+i*.4
++  rows.extend([IntradayBar(op,price,price+1,price-.5,price+.5,100),
++               IntradayBar(cl,price+.5,price+1.5,price,price+1,100)])
++ return rows
++def test_forming_daily_and_future_rows_excluded():
++ rows=raw_days();asof=datetime(2026,12,18,12,tzinfo=NY)
++ d=alt.daily_snapshot(rows,asof)
++ assert d['completed_session']=='2026-12-17'
++ assert d['close']!=rows[-1].close
++ d=alt.daily_snapshot(rows,datetime(2026,12,18,16,tzinfo=NY))
++ assert d['completed_session']=='2026-12-18'
++def test_stale_or_insufficient_daily_evidence_fails():
++ rows=raw_days()
++ with pytest.raises(ValueError,match='LATEST_COMPLETED'):alt.daily_snapshot(rows[:-2],datetime(2026,12,18,16,tzinfo=NY))
++ with pytest.raises(ValueError,match='WARMUP'):alt.daily_snapshot(rows[-4:],datetime(2026,12,18,16,tzinfo=NY))
++def test_owner_recovered_from_actual_entry(tmp_path):
++ when='2026-12-22T09:30:00-05:00'
++ (tmp_path/'open_positions.json').write_text(json.dumps({'positions':[{'symbol':'PLTU','opened_at':when}]}))
++ (tmp_path/'trade_history.json').write_text(json.dumps({'trades':[{'symbol':'PLTU','side':'BUY','execution_timestamp':when,'reason':'ENTRY_'+alt.BRANCH}]}))
++ assert alt.owner(tmp_path)==alt.BRANCH
++def test_daily_entry_once_and_no_installation_history_entry(tmp_path,monkeypatch):
++ monkeypatch.setattr(alt,'daily_snapshot',lambda *a:daily())
++ p=primary();state={};bar=SimpleNamespace(timestamp=datetime(2026,12,21,15,30,tzinfo=NY))
++ first=alt.workflow_decision(p,decision(),[],bar,state,tmp_path)
++ assert first.entry_signal
++ assert not alt.workflow_decision(p,decision(),[],bar,state,tmp_path).entry_signal
++ earlier=SimpleNamespace(timestamp=datetime(2026,12,18,15,30,tzinfo=NY))
++ assert not alt.workflow_decision(p,decision(),[],earlier,{},tmp_path).entry_signal
++def test_friday_setup_not_new_monday_morning_event(tmp_path,monkeypatch):
++ old=dict(daily(),completed_session='2026-12-18')
++ monkeypatch.setattr(alt,'daily_snapshot',lambda *a:old)
++ bar=SimpleNamespace(timestamp=datetime(2026,12,21,9,30,tzinfo=NY))
++ assert not alt.workflow_decision(primary(),decision(),[],bar,{},tmp_path).entry_signal
++
++def test_current_setup_needs_allocation_and_records_future_boundary(monkeypatch,tmp_path):
++ now=datetime(2026,12,21,10,15,tzinfo=NY)
++ monkeypatch.setattr(alt,'daily_snapshot',lambda *a:daily())
++ state={'allocation_notional':None}
++ alt.stage_current_setup(primary(),state,[],tmp_path,decision(),now)
++ assert 'pending_signal' not in state
++ state['allocation_notional']=315
++ alt.stage_current_setup(primary(),state,[],tmp_path,decision(),now)
++ assert state['pending_signal']['not_before']==now.isoformat()
++ assert state['pending_signal']['entry_branch']==alt.BRANCH
++ first=state['pending_signal'].copy()
++ alt.stage_current_setup(primary(),state,[],tmp_path,decision(),now+timedelta(hours=1))
++ assert state['pending_signal']==first
++
++def test_pending_never_fills_before_authorization_and_is_idempotent(tmp_path,monkeypatch):
++ import swing_trade_bot.frozen_primary_signal_execution_workflow as w
++ from swing_trade_bot.frozen_strategy_assignment_registry import load_frozen_symbol_stacks
++ primary_id='PLTU_TEST_PRIMARY'
++ cfg=tmp_path/'config.json';cfg.write_text(json.dumps({
++  'strategy_id':'SWING-001','paper_trade_mode':True,
++  'symbols':[{'symbol':'PLTU','primary_strategy_id':primary_id,'shadow_strategy_ids':[]}],
++  'strategies':[{'strategy_id':primary_id,'name':'Test','signal_symbol':'PLTR',
++  'vehicle_symbol':'PLTU','timeframe':'1H','engine_id':'BIGBELUGA_RANGE','parameters':{},
++  'assignment_mode':'DIRECT','enabled':True,'paper_trade_mode':True,'catastrophic_stop_percent':20}]}))
++ ledger=tmp_path/'ledger';ledger.mkdir()
++ (ledger/'open_positions.json').write_text(json.dumps({'positions':[],'paper_trade_mode':True}))
++ (ledger/'trade_history.json').write_text(json.dumps({'trades':[],'paper_trade_mode':True}))
++ intraday=tmp_path/'intraday';intraday.mkdir()
++ stamps=['2026-12-18T15:30:00-05:00','2026-12-18T15:59:00-05:00',
++         '2026-12-21T09:30:00-05:00','2026-12-21T10:29:00-05:00','2026-12-21T10:30:00-05:00']
++ for sym in ['PLTR','PLTU']:
++  (intraday/(sym+'.csv')).write_text('timestamp,open,high,low,close,volume\n'+
++   '\n'.join(t+',60,61,59,60,100' for t in stamps))
++ state=tmp_path/'state.json'
++ state.write_text(json.dumps({'paper_trade_mode':True,'symbols':{'PLTU':{'strategy_id':primary_id,
++  'signal_symbol':'PLTR','vehicle_symbol':'PLTU',
++  'last_processed_chart_bar':stamps[0],'last_processed_stop_raw_bar':stamps[1],
++  'allocation_notional':315,'pending_signal':{'side':'BUY','signal_chart_bar':stamps[0],
++  'not_before':'2026-12-21T09:45:00-05:00','reason':'CURRENT_SETUP_'+alt.BRANCH}}}}))
++ monkeypatch.setattr(w,'evaluate_frozen_signal',lambda *a:decision())
++ args=dict(config_path=cfg,intraday_dir=intraday,ledger_dir=ledger,state_path=state,report_path=tmp_path/'report.json')
++ w.run_frozen_primary_signal_execution(**args)
++ w.run_frozen_primary_signal_execution(**args)
++ trades=json.loads((ledger/'trade_history.json').read_text())['trades']
++ assert len(trades)==1 and trades[0]['execution_timestamp']=='2026-12-21T10:30:00-05:00'
++ w.run_frozen_primary_signal_execution(**args)
++ assert len(json.loads((ledger/'trade_history.json').read_text())['trades'])==1
+--- /dev/null
++++ b/main/docs/PLTU_DAILY_KELTNER_OR.md
+@@ -0,0 +1,33 @@
++# PLTU BigBeluga OR Daily Keltner entry
++Effective December 19, 2026, paper-only. User selected PLTU's own daily chart.
++BigBeluga remains PLTR 1H with its exact existing filters. If it has a confirmed
++entry, it wins. Otherwise PLTU's completed daily close above its upper Keltner
++channel qualifies independently. No score is added across the two alternatives.
++
++Daily Keltner uses existing OHLC4 Wilder RMA length 14 / factor 1.0.
++It is an UPPER_CLOSE setup, so it can qualify while already above the band;
++it does not fabricate a fresh crossover. No extra BigBeluga ATR/chop gate is
++applied to this alternate branch. Entry scoring is 100/100 when its own condition
++passes, otherwise the original BigBeluga component score remains visible.
++FH, shared cash allocation, paper execution, veto and existing risk protection remain.
++
++One PLTU position is shared by both routes. The entry reason includes
++PLTU_DAILY_KELTNER; management recovers ownership from the actual originating BUY.
++Keltner entries use completed daily close below the upper band as their technical
++exit. BigBeluga entries retain BigBeluga exits. Raw-price catastrophic stops and
++profit protection remain active regardless of entry branch. Exits and entries
++use next observed chart-bar opening prices under the existing paper workflow.
++
++Only complete NY sessions count, including early-close calendar handling.
++Future rows cannot enter earlier decisions. Daily confirmation arms only once
++on its newly completed session; missing/stale daily evidence cannot invent a signal.
++Installation does not insert a Friday trade or buy merely from a screenshot.
++Once fresh evidence and current governed allocation are present, the currently
++qualified completed daily UPPER_CLOSE setup may arm once. It records a not_before
++authorization time and can fill only at an observed chart-bucket open at/after
++that time. It never backdates to Friday or an earlier session opening price.
++Subsequent new completed daily confirmations may also arm, once per daily bar.
++The original strategy ID continues to own PLTU's allocation; entry_branch and
++trade reason distinguish Keltner from BigBeluga. Historical frozen checkpoint
++metrics describe BigBeluga only; do not attribute them to the OR extension.
++No inverse symbol or other strategy inherits this PLTU-only alternative.

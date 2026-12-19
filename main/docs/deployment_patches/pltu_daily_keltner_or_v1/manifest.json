@@ -1,0 +1,37 @@
+[
+  {
+    "path": "main/src/swing_trade_bot/assigned_strategy_entry_score.py",
+    "before_sha256": "11f33deb286414f01d3245a971a46eb7c4c7abee725ae70a5595d5afdd691815",
+    "after_sha256": "708c3de7a2aa7351bb47d2590f8107835b51ab98ecd187235f19d11c3b1907a7"
+  },
+  {
+    "path": "main/src/swing_trade_bot/frozen_primary_signal_execution_workflow.py",
+    "before_sha256": "bdb0e2714ec99e4022f8410450132d29a1f6c5b298b40b7b84537d4ba56dbb8d",
+    "after_sha256": "a5cf1bc8219f17a4cdb53447a002657b57d630ac1bd8cf57515efe843ec8dcb0"
+  },
+  {
+    "path": "main/src/swing_trade_bot/frozen_strategy_assignment_registry.py",
+    "before_sha256": "5a28afa31fb757c890070164a168d1963f58ce093d95c73f80c0a3e4286bd7a3",
+    "after_sha256": "a0887da38cef9bc7abe719553ac7f33c5722a9a541b93d2242ba71ce4ce3d5ad"
+  },
+  {
+    "path": "main/configs/frozen_strategy_assignments.json",
+    "before_sha256": "38ff20a17ca7f5740a01a7e2a2f1aa2868c0cf894dff2ef6f1aae2eb9d38897d",
+    "after_sha256": "3489f452871f768261bbe96a077cba8059b28186b8c82c06477a1fc0106ea98f"
+  },
+  {
+    "path": "main/src/swing_trade_bot/pltu_keltner_alternative.py",
+    "before_sha256": null,
+    "after_sha256": "811953b6b418c57d8dad20da03386a7ecb8ea96cc4cee59e779a473d6823e75a"
+  },
+  {
+    "path": "main/tests/test_pltu_keltner_alternative.py",
+    "before_sha256": null,
+    "after_sha256": "f004fbbaa67fff6cbe9e72cc13eb7443e884beecee465ed44591943bdfa4e0da"
+  },
+  {
+    "path": "main/docs/PLTU_DAILY_KELTNER_OR.md",
+    "before_sha256": null,
+    "after_sha256": "96359ffa2ca3d35ca86cb20e5aa8db000200725fa946b5ffbb2b5008d7355a85"
+  }
+]
