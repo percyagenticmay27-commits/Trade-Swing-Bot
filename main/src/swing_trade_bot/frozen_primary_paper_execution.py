@@ -92,6 +92,12 @@ def execute_frozen_primary_event(
     if not primary.enabled:
         raise ValueError("frozen DIRECT Primary is disabled")
 
+    if event.side == "BUY":
+        from .symbol_data_isolation import entry_data_block
+        block = entry_data_block(Path(config_path).resolve().parent.parent,
+                                 primary.signal_symbol, primary.vehicle_symbol)
+        if block:
+            raise ValueError(f"ENTRY_DATA_QUARANTINED: {block['reason_code']}: {block.get('symbol')}")
     ledger_dir = Path(ledger_dir)
     open_path = ledger_dir / "open_positions.json"
     history_path = ledger_dir / "trade_history.json"

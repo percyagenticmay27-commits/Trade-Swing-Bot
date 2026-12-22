@@ -11,6 +11,7 @@ Trade-Dividend-Bot repository.
 from __future__ import annotations
 
 import json
+import fcntl
 import os
 import tempfile
 from contextlib import contextmanager
@@ -56,21 +57,30 @@ def _atomic_write_json(payload: dict[str, Any], path: Path) -> Path:
 
 @contextmanager
 def _exclusive_lock(lock_path: Path) -> Iterator[None]:
-    """Fail closed when a scheduled Swing cycle is already running."""
+    """Hold a kernel lock; an abandoned file never prevents a new cycle.
+
+    Keep the inode in place on release: unlinking it allows two processes to
+    acquire locks on different inodes at the same pathname.
+    """
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError as exc:
-        raise RuntimeError(f"Swing operational cycle is already running: {lock_path}") from exc
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(f"pid={os.getpid()}\nstarted_at_utc={_utc_now()}\n")
-        yield
-    finally:
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(fd, "r+", encoding="utf-8") as handle:
         try:
-            lock_path.unlink()
-        except FileNotFoundError:
-            pass
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(f"Swing operational cycle is already running: {lock_path}") from exc
+        try:
+            handle.seek(0)
+            handle.truncate()
+            handle.write(f"pid={os.getpid()}\nstarted_at_utc={_utc_now()}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+            yield
+        finally:
+            handle.seek(0)
+            handle.truncate()
+            handle.flush()
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def build_operational_status(
@@ -132,6 +142,19 @@ def run_operational_cycle(
                     error = "Post-cycle runtime evidence authority audit failed"
             else:
                 error = f"Authoritative Swing cycle failed with exit code {cycle_exit}"
+                # Attach only same-cycle data failures; never blame an old report.
+                market_path = results_dir / "market_data_refresh_status.json"
+                try:
+                    market = json.loads(market_path.read_text())
+                    if cycle_exit == 2 and market.get("status") == "BLOCKED" and datetime.fromisoformat(market["generated_at_utc"].replace("Z", "+00:00")) >= datetime.fromisoformat(started.replace("Z", "+00:00")):
+                        failed = set(market.get("failed_symbols", []))
+                        details = [
+                            f"{row.get('symbol')}: {row.get('error') or 'stale or invalid history'}"
+                            for row in market.get("symbols", []) if row.get("symbol") in failed
+                        ]
+                        error += "; market-data preflight: " + "; ".join(details or sorted(failed))
+                except (OSError, ValueError, TypeError, KeyError):
+                    pass
 
             status = build_operational_status(
                 started_at_utc=started,
@@ -140,8 +163,36 @@ def run_operational_cycle(
                 audit=audit,
                 error=error,
             )
+            # Only attach current-cycle evidence; an old failure must not taint recovery.
+            try:
+                market = json.loads((results_dir / "market_data_refresh_status.json").read_text())
+                if datetime.fromisoformat(market["generated_at_utc"].replace("Z", "+00:00")) >= datetime.fromisoformat(started.replace("Z", "+00:00")):
+                    status["symbol_events"] = market.get("events", [])
+                    status["market_data_status"] = market.get("status")
+                    status["eligible_symbols"] = market.get("eligible_symbols", [])
+            except (OSError, ValueError, TypeError, KeyError):
+                pass
+            for filename, stage in [
+                ("intraday_market_data_refresh_status.json", "INTRADAY"),
+                ("frozen_primary_signal_execution_report.json", "EXECUTION"),
+            ]:
+                try:
+                    report = json.loads((results_dir / filename).read_text())
+                    stamp = report.get("generated_at_utc") or report.get("generated_at")
+                    if not stamp or datetime.fromisoformat(stamp.replace("Z", "+00:00")) < datetime.fromisoformat(started.replace("Z", "+00:00")):
+                        continue
+                    for row in report.get("rows", report.get("symbols", [])):
+                        if row.get("error") or row.get("reason_code"):
+                            status.setdefault("symbol_events", []).append({
+                                "symbol": row.get("symbol"), "stage": stage,
+                                "reason_code": row.get("reason_code") or "INTRADAY_REFRESH_ERROR",
+                                "detail": row.get("error"), "status": row.get("status")})
+                except (OSError, ValueError, TypeError, KeyError):
+                    pass
+            if status["status"] == "SUCCESS" and status.get("symbol_events"):
+                status["status"] = "SUCCESS_WITH_SYMBOL_ERRORS"
             _atomic_write_json(status, status_path)
-            return 0 if status["status"] == "SUCCESS" else (cycle_exit or 1)
+            return 0 if status["status"] in {"SUCCESS", "SUCCESS_WITH_SYMBOL_ERRORS"} else (cycle_exit or 1)
     except RuntimeError as exc:
         status = build_operational_status(
             started_at_utc=started,

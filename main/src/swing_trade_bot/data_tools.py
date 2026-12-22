@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -36,6 +37,9 @@ class SymbolValidation:
 
 def required_bars_for_symbol(symbol: str, *, as_of: date | None = None) -> int:
     """Return listing-age-aware history floor while preserving 50-bar signal evidence."""
+    from .inverse_entry_policy import ALLOWED_SYMBOLS
+    if symbol.strip().upper() in ALLOWED_SYMBOLS:
+        return MINIMUM_SIGNAL_BARS
     inception = known_inception_date(symbol)
     if inception is None:
         return MINIMUM_BARS
@@ -53,14 +57,18 @@ def validate_data_directory(
     symbols: tuple[str, ...] = REQUIRED_SYMBOLS,
 ) -> list[SymbolValidation]:
     """Validate OHLCV CSV files for the requested evidence symbols."""
-    return [
-        _validate_symbol_csv(
-            symbol,
-            data_dir / f"{symbol}.csv",
-            required_bars=required_bars_for_symbol(symbol, as_of=as_of),
-        )
-        for symbol in symbols
-    ]
+    results = []
+    for symbol in symbols:
+        path = data_dir / f"{symbol}.csv"
+        required = required_bars_for_symbol(symbol, as_of=as_of)
+        try:
+            result = _validate_symbol_csv(symbol, path, required_bars=required)
+        except Exception as exc:
+            result = SymbolValidation(symbol=symbol, path=path, exists=path.exists(),
+                required_bars=required,
+                invalid_rows=(f"VALIDATION_ERROR: {type(exc).__name__}: {exc}",))
+        results.append(result)
+    return results
 
 
 def format_validation_summary(results: list[SymbolValidation]) -> str:
@@ -122,7 +130,12 @@ def _validate_symbol_csv(symbol: str, path: Path, *, required_bars: int = MINIMU
         previous_date: date | None = None
         for row_number, row in enumerate(reader, start=2):
             row_count += 1
-            parsed_date, issues = _validate_row(row, row_number)
+            normalized_row = {
+                str(column).strip().lower(): value
+                for column, value in row.items()
+                if column is not None
+            }
+            parsed_date, issues = _validate_row(normalized_row, row_number)
             invalid_rows.extend(issues)
             if parsed_date is not None:
                 parsed_dates.append(parsed_date)
@@ -168,7 +181,7 @@ def _validate_row(row: dict[str, str], row_number: int) -> tuple[date | None, li
         except ValueError:
             issues.append(f"row {row_number}: invalid {column}")
             continue
-        if prices[column] <= 0:
+        if not math.isfinite(prices[column]) or prices[column] <= 0:
             issues.append(f"row {row_number}: {column} must be positive")
     volume_value = row.get("volume", "")
     if volume_value is None or not volume_value.strip():
@@ -176,7 +189,7 @@ def _validate_row(row: dict[str, str], row_number: int) -> tuple[date | None, li
     else:
         try:
             volume = float(volume_value)
-            if volume < 0:
+            if not math.isfinite(volume) or volume < 0:
                 issues.append(f"row {row_number}: volume must be non-negative")
         except ValueError:
             issues.append(f"row {row_number}: invalid volume")

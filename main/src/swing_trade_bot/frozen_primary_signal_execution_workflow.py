@@ -72,142 +72,168 @@ def run_frozen_primary_signal_execution(
     rows: list[dict[str, Any]] = []
 
     for stack in stacks:
-        primary = stack.primary
-        symbol = stack.symbol
-        signal_symbol = primary.signal_symbol
-        vehicle_symbol = primary.vehicle_symbol
-        execution_timing = frozen_engine_execution_timing(primary.engine_id)
-        if vehicle_symbol != symbol:
-            rows.append(_row(symbol, primary.strategy_id, "INVALID_VEHICLE_STACK_MAPPING"))
-            continue
-        if not primary.enabled:
-            rows.append(_row(symbol, primary.strategy_id, "PRIMARY_DISABLED"))
-            continue
-
-        signal_path = Path(intraday_dir) / f"{signal_symbol}.csv"
-        vehicle_path = Path(intraday_dir) / f"{vehicle_symbol}.csv"
-        if not signal_path.is_file() or not vehicle_path.is_file():
-            rows.append(_row(
-                symbol,
-                primary.strategy_id,
-                "MISSING_INTRADAY_MARKET_DATA",
-                signal_symbol=signal_symbol,
-                vehicle_symbol=vehicle_symbol,
-                signal_data_available=signal_path.is_file(),
-                vehicle_data_available=vehicle_path.is_file(),
-            ))
-            continue
-
         try:
-            signal_raw_rows = load_intraday_csv(signal_path, source_timezone=source_timezone)
-            signal_session_rows = regular_session_rows(signal_raw_rows)
-            signal_chart_bars = build_chart_bars(signal_session_rows, primary.timeframe)  # type: ignore[arg-type]
-            completed_signal_bars = _completed_chart_bars(signal_chart_bars, signal_session_rows, primary.timeframe)
+            primary = stack.primary
+            symbol = stack.symbol
+            signal_symbol = primary.signal_symbol
+            vehicle_symbol = primary.vehicle_symbol
+            execution_timing = frozen_engine_execution_timing(primary.engine_id)
+            if vehicle_symbol != symbol:
+                rows.append(_row(symbol, primary.strategy_id, "INVALID_VEHICLE_STACK_MAPPING"))
+                continue
+            if not primary.enabled:
+                rows.append(_row(symbol, primary.strategy_id, "PRIMARY_DISABLED"))
+                continue
 
-            if signal_path == vehicle_path:
-                vehicle_session_rows = signal_session_rows
-                vehicle_chart_bars = signal_chart_bars
-            else:
-                vehicle_raw_rows = load_intraday_csv(vehicle_path, source_timezone=source_timezone)
-                vehicle_session_rows = regular_session_rows(vehicle_raw_rows)
-                vehicle_chart_bars = build_chart_bars(vehicle_session_rows, primary.timeframe)  # type: ignore[arg-type]
-        except (OSError, ValueError, TypeError) as exc:
-            rows.append(_row(symbol, primary.strategy_id, "MARKET_DATA_ERROR", error=f"{type(exc).__name__}: {exc}"))
-            continue
-        if not signal_chart_bars or not vehicle_chart_bars:
-            rows.append(_row(symbol, primary.strategy_id, "NO_CHART_BARS"))
-            continue
-        if not completed_signal_bars:
-            rows.append(_row(symbol, primary.strategy_id, "NO_COMPLETED_CHART_BARS"))
-            continue
-        if not vehicle_session_rows:
-            rows.append(_row(symbol, primary.strategy_id, "NO_VEHICLE_SESSION_ROWS"))
-            continue
+            from .symbol_data_isolation import entry_data_block
+            quarantine = entry_data_block(Path(config_path).resolve().parent.parent,
+                                          signal_symbol, vehicle_symbol)
+            saved = symbols_state.get(symbol)
+            if isinstance(saved, dict):
+                if quarantine:
+                    saved["entry_quarantine_active"] = True
+                    if isinstance(saved.get("pending_signal"), Mapping) and saved["pending_signal"].get("side") == "BUY":
+                        saved["pending_signal"] = None
+                elif saved.pop("entry_quarantine_active", False):
+                    saved["suppress_recovery_entries"] = True
+            signal_path = Path(intraday_dir) / f"{signal_symbol}.csv"
+            vehicle_path = Path(intraday_dir) / f"{vehicle_symbol}.csv"
+            if not signal_path.is_file() or not vehicle_path.is_file():
+                rows.append(_row(
+                    symbol,
+                    primary.strategy_id,
+                    "MISSING_INTRADAY_MARKET_DATA",
+                    signal_symbol=signal_symbol,
+                    vehicle_symbol=vehicle_symbol,
+                    signal_data_available=signal_path.is_file(),
+                    vehicle_data_available=vehicle_path.is_file(),
+                ))
+                continue
 
-        symbol_state = dict(symbols_state.get(symbol, {}))
-        latest_timestamp = completed_signal_bars[-1].timestamp.isoformat()
-        latest_raw_timestamp = vehicle_session_rows[-1].timestamp.isoformat()
-        if not symbol_state:
-            budget = _current_position_cost_basis(Path(ledger_dir), vehicle_symbol)
-            symbols_state[symbol] = {
-                "strategy_id": primary.strategy_id,
-                "signal_symbol": signal_symbol,
-                "vehicle_symbol": vehicle_symbol,
-                "execution_timing": execution_timing,
-                "last_processed_chart_bar": latest_timestamp,
-                "last_processed_stop_raw_bar": latest_raw_timestamp,
-                "pending_signal": None,
-                "allocation_notional": budget,
-                "vehicle_high_water_mark": None,
-                "initialized_at_utc": _utc_now(),
-            }
-            rows.append({
-                **_row(symbol, primary.strategy_id, "BASELINE_INITIALIZED"),
-                "signal_symbol": signal_symbol,
-                "vehicle_symbol": vehicle_symbol,
-                "execution_timing": execution_timing,
-                "last_processed_chart_bar": latest_timestamp,
-                "last_processed_stop_raw_bar": latest_raw_timestamp,
-                "allocation_notional": budget,
-                "catastrophic_stop_percent": primary.catastrophic_stop_percent,
-                "executed_events": [],
-            })
-            continue
+            try:
+                signal_raw_rows = load_intraday_csv(signal_path, source_timezone=source_timezone)
+                signal_session_rows = regular_session_rows(signal_raw_rows)
+                signal_chart_bars = build_chart_bars(signal_session_rows, primary.timeframe)  # type: ignore[arg-type]
+                completed_signal_bars = _completed_chart_bars(signal_chart_bars, signal_session_rows, primary.timeframe)
 
-        if str(symbol_state.get("strategy_id", "")) != primary.strategy_id:
-            symbol_state["strategy_id"] = primary.strategy_id
+                if signal_path == vehicle_path:
+                    vehicle_session_rows = signal_session_rows
+                    vehicle_chart_bars = signal_chart_bars
+                else:
+                    vehicle_raw_rows = load_intraday_csv(vehicle_path, source_timezone=source_timezone)
+                    vehicle_session_rows = regular_session_rows(vehicle_raw_rows)
+                    vehicle_chart_bars = build_chart_bars(vehicle_session_rows, primary.timeframe)  # type: ignore[arg-type]
+            except Exception as exc:
+                rows.append(_row(symbol, primary.strategy_id, "MARKET_DATA_ERROR", reason_code="INVALID_INTRADAY_HISTORY", error=f"{type(exc).__name__}: {exc}"))
+                continue
+            if not signal_chart_bars or not vehicle_chart_bars:
+                rows.append(_row(symbol, primary.strategy_id, "NO_CHART_BARS"))
+                continue
+            if not completed_signal_bars:
+                rows.append(_row(symbol, primary.strategy_id, "NO_COMPLETED_CHART_BARS"))
+                continue
+            if not vehicle_session_rows:
+                rows.append(_row(symbol, primary.strategy_id, "NO_VEHICLE_SESSION_ROWS"))
+                continue
+
+            symbol_state = dict(symbols_state.get(symbol, {}))
+            latest_timestamp = completed_signal_bars[-1].timestamp.isoformat()
+            latest_raw_timestamp = vehicle_session_rows[-1].timestamp.isoformat()
+            if not symbol_state:
+                budget = _current_position_cost_basis(Path(ledger_dir), vehicle_symbol)
+                symbols_state[symbol] = {
+                    "strategy_id": primary.strategy_id,
+                    "signal_symbol": signal_symbol,
+                    "vehicle_symbol": vehicle_symbol,
+                    "execution_timing": execution_timing,
+                    "last_processed_chart_bar": latest_timestamp,
+                    "last_processed_stop_raw_bar": latest_raw_timestamp,
+                    "pending_signal": None,
+                    "allocation_notional": budget,
+                    "vehicle_high_water_mark": None,
+                    "initialized_at_utc": _utc_now(),
+                }
+                rows.append({
+                    **_row(symbol, primary.strategy_id, "BASELINE_INITIALIZED"),
+                    "signal_symbol": signal_symbol,
+                    "vehicle_symbol": vehicle_symbol,
+                    "execution_timing": execution_timing,
+                    "last_processed_chart_bar": latest_timestamp,
+                    "last_processed_stop_raw_bar": latest_raw_timestamp,
+                    "allocation_notional": budget,
+                    "catastrophic_stop_percent": primary.catastrophic_stop_percent,
+                    "executed_events": [],
+                })
+                continue
+
+            if str(symbol_state.get("strategy_id", "")) != primary.strategy_id:
+                symbol_state["strategy_id"] = primary.strategy_id
+                symbol_state["signal_symbol"] = signal_symbol
+                symbol_state["vehicle_symbol"] = vehicle_symbol
+                symbol_state["execution_timing"] = execution_timing
+                symbol_state["last_processed_chart_bar"] = latest_timestamp
+                symbol_state["last_processed_stop_raw_bar"] = latest_raw_timestamp
+                symbol_state["pending_signal"] = None
+                symbol_state["vehicle_high_water_mark"] = None
+                if symbol_state.get("allocation_notional") in (None, 0, 0.0):
+                    symbol_state["allocation_notional"] = _current_position_cost_basis(Path(ledger_dir), vehicle_symbol)
+                symbols_state[symbol] = symbol_state
+                rows.append({
+                    **_row(symbol, primary.strategy_id, "PRIMARY_CHANGE_REBASELINED"),
+                    "signal_symbol": signal_symbol,
+                    "vehicle_symbol": vehicle_symbol,
+                    "execution_timing": execution_timing,
+                    "last_processed_chart_bar": latest_timestamp,
+                    "last_processed_stop_raw_bar": latest_raw_timestamp,
+                    "catastrophic_stop_percent": primary.catastrophic_stop_percent,
+                    "executed_events": [],
+                })
+                continue
+
+            saved_signal_symbol = str(symbol_state.get("signal_symbol", signal_symbol)).strip().upper()
+            saved_vehicle_symbol = str(symbol_state.get("vehicle_symbol", vehicle_symbol)).strip().upper()
+            if saved_signal_symbol != signal_symbol or saved_vehicle_symbol != vehicle_symbol:
+                raise ValueError("frozen Primary signal/vehicle mapping changed without a new strategy_id")
             symbol_state["signal_symbol"] = signal_symbol
             symbol_state["vehicle_symbol"] = vehicle_symbol
             symbol_state["execution_timing"] = execution_timing
-            symbol_state["last_processed_chart_bar"] = latest_timestamp
-            symbol_state["last_processed_stop_raw_bar"] = latest_raw_timestamp
-            symbol_state["pending_signal"] = None
-            symbol_state["vehicle_high_water_mark"] = None
-            if symbol_state.get("allocation_notional") in (None, 0, 0.0):
-                symbol_state["allocation_notional"] = _current_position_cost_basis(Path(ledger_dir), vehicle_symbol)
-            symbols_state[symbol] = symbol_state
-            rows.append({
-                **_row(symbol, primary.strategy_id, "PRIMARY_CHANGE_REBASELINED"),
-                "signal_symbol": signal_symbol,
-                "vehicle_symbol": vehicle_symbol,
-                "execution_timing": execution_timing,
-                "last_processed_chart_bar": latest_timestamp,
-                "last_processed_stop_raw_bar": latest_raw_timestamp,
-                "catastrophic_stop_percent": primary.catastrophic_stop_percent,
-                "executed_events": [],
-            })
+
+            if not str(symbol_state.get("last_processed_stop_raw_bar", "")):
+                symbol_state["last_processed_stop_raw_bar"] = latest_raw_timestamp
+                symbol_state["stop_cursor_migrated_at_utc"] = _utc_now()
+
+            try:
+                result = _process_symbol(
+                    symbol=symbol,
+                    primary=primary,
+                    signal_chart_bars=signal_chart_bars,
+                    completed_signal_bars=completed_signal_bars,
+                    vehicle_chart_bars=vehicle_chart_bars,
+                    vehicle_raw_rows=vehicle_session_rows,
+                    ledger_dir=Path(ledger_dir),
+                    config_path=Path(config_path),
+                    symbol_state=symbol_state,
+                )
+            except Exception as exc:
+                rows.append(_row(symbol, primary.strategy_id, "EXECUTION_ERROR", reason_code="SYMBOL_EXECUTION_ERROR", error=f"{type(exc).__name__}: {exc}"))
+                continue
+            symbols_state[symbol] = result.pop("state")
+            rows.append(result)
+        except Exception as exc:
+            rows.append(_row(stack.symbol, stack.primary.strategy_id,
+                "SYMBOL_PROCESSING_ERROR", reason_code="SYMBOL_PROCESSING_ERROR",
+                error=f"{type(exc).__name__}: {exc}"))
             continue
 
-        saved_signal_symbol = str(symbol_state.get("signal_symbol", signal_symbol)).strip().upper()
-        saved_vehicle_symbol = str(symbol_state.get("vehicle_symbol", vehicle_symbol)).strip().upper()
-        if saved_signal_symbol != signal_symbol or saved_vehicle_symbol != vehicle_symbol:
-            raise ValueError("frozen Primary signal/vehicle mapping changed without a new strategy_id")
-        symbol_state["signal_symbol"] = signal_symbol
-        symbol_state["vehicle_symbol"] = vehicle_symbol
-        symbol_state["execution_timing"] = execution_timing
-
-        if not str(symbol_state.get("last_processed_stop_raw_bar", "")):
-            symbol_state["last_processed_stop_raw_bar"] = latest_raw_timestamp
-            symbol_state["stop_cursor_migrated_at_utc"] = _utc_now()
-
-        try:
-            result = _process_symbol(
-                symbol=symbol,
-                primary=primary,
-                signal_chart_bars=signal_chart_bars,
-                completed_signal_bars=completed_signal_bars,
-                vehicle_chart_bars=vehicle_chart_bars,
-                vehicle_raw_rows=vehicle_session_rows,
-                ledger_dir=Path(ledger_dir),
-                config_path=Path(config_path),
-                symbol_state=symbol_state,
-            )
-        except (OSError, ValueError, TypeError) as exc:
-            rows.append(_row(symbol, primary.strategy_id, "EXECUTION_ERROR", error=f"{type(exc).__name__}: {exc}"))
-            continue
-        symbols_state[symbol] = result.pop("state")
-        rows.append(result)
-
+    from .symbol_data_isolation import entry_data_block
+    by_symbol = {stack.symbol: stack.primary for stack in stacks}
+    for row in rows:
+        spec = by_symbol[row["symbol"]]
+        block = entry_data_block(Path(config_path).resolve().parent.parent,
+                                 spec.signal_symbol, spec.vehicle_symbol)
+        if block:
+            row.update(reason_code=block["reason_code"], data_event=block,
+                       entry_data_status="QUARANTINED")
     updated_state = {**_safety(), "symbols": symbols_state}
     _atomic_json(state_path, updated_state)
     report = {
@@ -258,17 +284,42 @@ def _process_symbol(*, symbol, primary, signal_chart_bars, completed_signal_bars
         raise ValueError("saved signal chart-bar cursor is no longer present in intraday archive")
     completed_timestamps = {bar.timestamp.isoformat() for bar in completed_signal_bars}
     execution_timing = frozen_engine_execution_timing(primary.engine_id)
+    from .pltu_keltner_alternative import enabled,stage_current_setup
+    if enabled(primary):
+        stage_current_setup(primary,symbol_state,vehicle_raw_rows,ledger_dir,
+            evaluate_frozen_signal(primary.engine_id,primary.parameters,completed_signal_bars))
+    from .symbol_data_isolation import entry_data_block
+    data_block = entry_data_block(config_path.resolve().parent.parent,
+                                 primary.signal_symbol, primary.vehicle_symbol)
+    if symbol_state.pop("suppress_recovery_entries", False) and not data_block:
+        data_block = {"reason_code": "DATA_RECOVERY_REBASELINE", "symbol": symbol}
     pending = symbol_state.get("pending_signal")
+    if data_block and isinstance(pending, Mapping) and str(pending.get("side", "")).upper() == "BUY":
+        pending = None  # Discard the blocked setup; never fill it on recovery.
     executed: list[dict[str, Any]] = []
+    blocked_entry = False
+    latest_signal_diagnostics = symbol_state.get("latest_signal_diagnostics")
+    latest_signal_bar = symbol_state.get("latest_signal_bar")
     start_index = index_by_timestamp[last_processed] + 1
 
     if execution_timing == "CONFIRMED_SIGNAL_BAR_CLOSE":
         pending = None
 
+    if (
+        isinstance(pending, Mapping)
+        and str(pending.get("side", "")).upper() == "BUY"
+        and not _has_open_position(ledger_dir, primary.vehicle_symbol)
+        and not _has_allocation_notional(symbol_state)
+    ):
+        pending = None
+        blocked_entry = True
+
     if execution_timing == "CONFIRMED_SIGNAL_NEXT_CHART_BAR_OPEN" and isinstance(pending, Mapping) and start_index < len(signal_chart_bars):
         boundary = signal_chart_bars[start_index].timestamp
         next_boundary = signal_chart_bars[start_index + 1].timestamp if start_index + 1 < len(signal_chart_bars) else None
-        fill_row = _first_vehicle_row_in_bucket(boundary, next_boundary, vehicle_raw_rows)
+        not_before = _parse_timestamp(pending["not_before"]) if pending.get("not_before") else None
+        fill_row = (_first_vehicle_row_in_bucket(boundary, next_boundary, vehicle_raw_rows)
+                    if not_before is None or boundary >= not_before else None)
         if fill_row is not None:
             event = _event_from_pending(symbol=primary.vehicle_symbol, strategy_id=primary.strategy_id, pending=pending, fill_timestamp=fill_row.timestamp.isoformat(), fill_price=fill_row.open, target_notional=_allocation_notional(symbol_state))
             applied = execute_frozen_primary_event(event, config_path=config_path, ledger_dir=ledger_dir)
@@ -287,6 +338,15 @@ def _process_symbol(*, symbol, primary, signal_chart_bars, completed_signal_bars
             continue
 
         decision = evaluate_frozen_signal(primary.engine_id, primary.parameters, signal_chart_bars[: index + 1])
+        from .pltu_keltner_alternative import workflow_decision,BRANCH
+        decision=workflow_decision(primary,decision,vehicle_raw_rows,bar,symbol_state,ledger_dir)
+        latest_signal_diagnostics = dict(getattr(decision, "diagnostics", {}) or {})
+        latest_signal_diagnostics.update({
+            "entry_signal": bool(decision.entry_signal),
+            "exit_signal": bool(decision.exit_signal),
+            "engine_id": primary.engine_id,
+        })
+        latest_signal_bar = bar.timestamp.isoformat()
         position_open = _has_open_position(ledger_dir, primary.vehicle_symbol)
         desired_side = None
         reason = None
@@ -294,10 +354,15 @@ def _process_symbol(*, symbol, primary, signal_chart_bars, completed_signal_bars
             desired_side = "SELL"
             reason = "FROZEN_DIRECT_PRIMARY_CONFIRMED_TECHNICAL_EXIT"
         elif not position_open and decision.entry_signal:
-            desired_side = "BUY"
-            reason = "FROZEN_DIRECT_PRIMARY_CONFIRMED_ENTRY"
+            if not data_block and _has_allocation_notional(symbol_state):
+                desired_side = "BUY"
+                reason = "FROZEN_DIRECT_PRIMARY_CONFIRMED_ENTRY"
+            else:
+                blocked_entry = True
 
         if desired_side is not None:
+            branch=(getattr(decision,'diagnostics',{}) or {}).get('entry_branch')
+            if branch==BRANCH:reason=reason+'_'+BRANCH
             if execution_timing == "CONFIRMED_SIGNAL_BAR_CLOSE":
                 fill_row = _last_vehicle_row_in_bucket(bar.timestamp, next_timestamp, vehicle_raw_rows)
                 if fill_row is None:
@@ -325,7 +390,24 @@ def _process_symbol(*, symbol, primary, signal_chart_bars, completed_signal_bars
         symbol_state["last_processed_chart_bar"] = bar.timestamp.isoformat()
 
     symbol_state["pending_signal"] = pending
-    return {**_row(symbol, primary.strategy_id, "PROCESSED"), "signal_symbol": primary.signal_symbol, "vehicle_symbol": primary.vehicle_symbol, "execution_timing": execution_timing, "last_processed_chart_bar": symbol_state["last_processed_chart_bar"], "last_processed_stop_raw_bar": symbol_state.get("last_processed_stop_raw_bar"), "catastrophic_stop_percent": primary.catastrophic_stop_percent, "vehicle_high_water_mark": symbol_state.get("vehicle_high_water_mark"), "pending_signal": pending, "executed_events": executed, "state": symbol_state}
+    symbol_state["latest_signal_diagnostics"] = latest_signal_diagnostics
+    symbol_state["latest_signal_bar"] = latest_signal_bar
+    status = ("ENTRY_DATA_QUARANTINED" if data_block else
+              "WAITING_FOR_GOVERNED_ALLOCATION" if blocked_entry else "PROCESSED")
+    result = {**_row(symbol, primary.strategy_id, status), "signal_symbol": primary.signal_symbol, "vehicle_symbol": primary.vehicle_symbol, "execution_timing": execution_timing, "last_processed_chart_bar": symbol_state["last_processed_chart_bar"], "last_processed_stop_raw_bar": symbol_state.get("last_processed_stop_raw_bar"), "catastrophic_stop_percent": primary.catastrophic_stop_percent, "vehicle_high_water_mark": symbol_state.get("vehicle_high_water_mark"), "pending_signal": pending, "executed_events": executed, "latest_signal_diagnostics": latest_signal_diagnostics, "latest_signal_bar": latest_signal_bar, "frozen_parameters": dict(primary.parameters), "state": symbol_state}
+    if data_block:
+        result["reason_code"] = data_block["reason_code"]
+        result["data_event"] = data_block
+        result["blocked_entry_reason"] = data_block["reason_code"]
+    elif blocked_entry:
+        result["blocked_entry_reason"] = "FH_AND_ENTRY_PASS_WITH_CURRENT_PORTFOLIO_ALLOCATION_REQUIRED"
+    elif (
+        not executed
+        and not _has_open_position(ledger_dir, primary.vehicle_symbol)
+        and _has_allocation_notional(symbol_state)
+    ):
+        result["entry_state"] = "PROMOTED_AND_ALLOCATED_WAITING_FOR_PRIMARY_ENTRY_SIGNAL"
+    return result
 
 
 def _process_catastrophic_stop_bucket(*, symbol: str, strategy_id: str, catastrophic_stop_percent: float | None, bucket_start: datetime, bucket_end: datetime | None, raw_rows: Sequence[IntradayBar], ledger_dir: Path, config_path: Path, symbol_state: dict[str, Any]) -> dict[str, Any] | None:
@@ -390,6 +472,15 @@ def _event_from_pending(*, symbol: str, strategy_id: str, pending: Mapping[str, 
     if side not in {"BUY", "SELL"}:
         raise ValueError("pending signal side must be BUY or SELL")
     return FrozenPrimaryExecutionEvent(symbol=symbol, strategy_id=strategy_id, side=side, execution_timestamp=fill_timestamp, price=fill_price, reason=str(pending.get("reason", "FROZEN_DIRECT_PRIMARY_PENDING_SIGNAL")), target_notional=target_notional if side == "BUY" else None)
+
+
+def _has_allocation_notional(symbol_state: Mapping[str, Any]) -> bool:
+    value = symbol_state.get("allocation_notional")
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(number) and number > 0
 
 
 def _allocation_notional(symbol_state: Mapping[str, Any]) -> float:

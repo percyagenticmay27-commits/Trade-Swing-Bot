@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -67,6 +68,7 @@ def build_historical_data(
     import_dir: Path | None = None,
     symbols: tuple[str, ...] = REQUIRED_SYMBOLS,
     max_cache_age_days: int = DEFAULT_MAX_CACHE_AGE_DAYS,
+    completed_through: date | None = None,
 ) -> DownloadRun:
     """Download, merge, write, and validate historical OHLCV CSVs.
 
@@ -83,18 +85,25 @@ def build_historical_data(
 
     end = date.today()
     start = end - timedelta(days=round(years * 365.25))
-    summaries = tuple(
-        _update_symbol(
-            symbol,
-            data_dir,
-            start=start,
-            end=end,
-            refresh=refresh,
-            import_dir=import_dir,
-            max_cache_age_days=max_cache_age_days,
-        )
-        for symbol in symbols
-    )
+    def update_one(symbol: str) -> DownloadSummary:
+        try:
+            return _update_symbol(
+                symbol,
+                data_dir,
+                start=start,
+                end=end,
+                refresh=refresh,
+                import_dir=import_dir,
+                max_cache_age_days=max_cache_age_days,
+                completed_through=completed_through,
+            )
+        except Exception as exc:
+            # Acquisition failures belong to this symbol, not the whole batch.
+            return DownloadSummary(symbol=symbol, rows=0, start_date=None,
+                end_date=None, updated=False, source="UNAVAILABLE",
+                error=f"SYMBOL_REFRESH_ERROR: {type(exc).__name__}: {exc}",
+                is_stale=True, retrieved_at_utc=datetime.now(timezone.utc).isoformat())
+    summaries = tuple(update_one(symbol) for symbol in symbols)
     validations = validate_data_directory(data_dir, as_of=end, symbols=symbols)
     return DownloadRun(
         summaries=summaries,
@@ -153,14 +162,20 @@ def _update_symbol(
     refresh: bool,
     import_dir: Path | None,
     max_cache_age_days: int,
+    completed_through: date | None = None,
 ) -> DownloadSummary:
     path = data_dir / f"{symbol}.csv"
-    existing = {} if refresh else _bars_by_date(_load_local_csv(path))
+    local_bars = [] if refresh else _load_local_csv(path)
+    existing = _bars_by_date(_completed_bars(local_bars, completed_through, data_dir, symbol, "cache"))
+    if len(existing) != len(local_bars) and not refresh:
+        _write_csv(path, sorted(existing.values(), key=lambda bar: bar.date))
     retrieved_at = _utc_now()
 
     if existing and not refresh:
         local = tuple(sorted(existing.values(), key=lambda bar: bar.date))
-        if _cache_is_fresh(local[-1].date, as_of=end, max_age_days=max_cache_age_days):
+        if (not _bar_validation_errors(local)
+                and (completed_through is None or local[-1].date >= completed_through)
+                and _cache_is_fresh(local[-1].date, as_of=end, max_age_days=max_cache_age_days)):
             return _summary(
                 symbol,
                 local,
@@ -181,8 +196,24 @@ def _update_symbol(
         ("stooq", _download_stooq),
     ):
         try:
-            downloaded = provider(symbol, start, end)
+            downloaded = _completed_bars(provider(symbol, start, end), completed_through, data_dir, symbol, provider_name)
             if downloaded:
+                issues = _bar_validation_errors(downloaded)
+                if issues:
+                    errors.append(f"{provider_name}: invalid OHLCV: {'; '.join(issues)}")
+                    downloaded = []
+                    continue
+                candidate = dict(existing)
+                candidate.update(_bars_by_date(downloaded))
+                issues = _bar_validation_errors(tuple(candidate.values()))
+                if issues:
+                    errors.append(f"{provider_name}: merged history invalid: {'; '.join(issues)}")
+                    downloaded = []
+                    continue
+                if completed_through is not None and max(candidate) < completed_through:
+                    errors.append(f"{provider_name}: history ends {max(candidate)} before required completed session {completed_through}")
+                    downloaded = []
+                    continue
                 source = provider_name
                 break
             errors.append(f"{provider_name}: no rows")
@@ -191,9 +222,19 @@ def _update_symbol(
 
     if not downloaded and import_dir is not None:
         imported = import_dir / f"{symbol}.csv"
-        downloaded = _load_local_csv(imported)
+        downloaded = _completed_bars(_load_local_csv(imported), completed_through, data_dir, symbol, "historical_csv")
         if downloaded:
-            source = "historical_csv"
+            candidate = dict(existing)
+            candidate.update(_bars_by_date(downloaded))
+            issues = _bar_validation_errors(tuple(candidate.values()))
+            if issues:
+                errors.append(f"historical_csv: invalid OHLCV: {'; '.join(issues)}")
+                downloaded = []
+            elif completed_through is not None and max(candidate) < completed_through:
+                errors.append(f"historical_csv: history ends {max(candidate)} before required completed session {completed_through}")
+                downloaded = []
+            else:
+                source = "historical_csv"
         else:
             errors.append("historical_csv: no rows")
 
@@ -301,6 +342,43 @@ def _read_url(url: str) -> str:
                 raise
             time.sleep(HTTP_429_BACKOFF_SECONDS[attempt])
     raise RuntimeError("unreachable market-data retry state")
+
+
+def _completed_bars(bars, completed_through, data_dir, symbol, source):
+    if completed_through is None:
+        return bars
+    incomplete = [bar for bar in bars if bar.date > completed_through]
+    if incomplete:
+        folder = data_dir / "incomplete_daily"
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f"{symbol}.json"
+        from dataclasses import asdict
+        payload = {"symbol": symbol, "source": source, "saved_at_utc": _utc_now(),
+            "reason": "DAILY_SESSION_NOT_COMPLETED", "completed_through": completed_through.isoformat(),
+            "bars": [dict(asdict(bar), date=bar.date.isoformat()) for bar in incomplete]}
+        temp = target.with_suffix(".json.tmp")
+        temp.write_text(json.dumps(payload, indent=2) + "\n")
+        temp.replace(target)
+    return [bar for bar in bars if bar.date <= completed_through]
+
+
+def _bar_validation_errors(bars) -> list[str]:
+    """Reject inconsistent source prices; never clamp or synthesize OHLC values."""
+    issues = []
+    for bar in bars:
+        values = (bar.open, bar.high, bar.low, bar.close, bar.volume)
+        reason = None
+        if not all(math.isfinite(value) for value in values):
+            reason = "non-finite OHLCV"
+        elif min(bar.open, bar.high, bar.low, bar.close) <= 0 or bar.volume < 0:
+            reason = "non-positive price or negative volume"
+        elif bar.high < max(bar.open, bar.close, bar.low):
+            reason = "high must be >= open, close and low"
+        elif bar.low > min(bar.open, bar.close):
+            reason = "low must be <= open and close"
+        if reason:
+            issues.append(f"{bar.date.isoformat()}: {reason}")
+    return issues
 
 
 def _cache_is_fresh(last_date: date, *, as_of: date, max_age_days: int) -> bool:
